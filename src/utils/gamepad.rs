@@ -273,11 +273,15 @@ fn parse_block(block: &str) -> Option<GamepadInfo> {
     })
 }
 
-/// 是否手柄：有 ABS 轴，且（命中手柄按键区 或 内核 joydev 建了 js 节点）。
+/// 是否手柄：有 ABS 轴，且（命中手柄按键区 或 是内核 joydev 建立 js 节点的
+/// 非鼠标设备）。
 ///
 /// 按键区取 0x120..=0x13f（BTN_TRIGGER..BTN_MODE/THUMBR）与 0x220..=0x223（BTN_DPAD_*），
 /// 刻意排除 0x110..=0x11f（鼠标键）与 0x14a（BTN_TOUCH）——否则 DS4/DualSense 的
 /// 触控板节点、带 ABS 的多媒体键盘都会被误判。
+///
+/// 注意虚拟鼠标（如 RustDesk 等 uinput 设备 `mouce-library-fake-mouse`）同时声明
+/// EV_REL + EV_ABS，且内核 joydev 也会给它建 `jsN` 节点；只看 `js` 会把鼠标误当手柄。
 fn is_gamepad(ev: u64, key: &[u64], abs: &[u64], handlers: &[String]) -> bool {
     let has_abs = ev & (1 << 3) != 0 || !abs.is_empty();
     if !has_abs {
@@ -286,8 +290,15 @@ fn is_gamepad(ev: u64, key: &[u64], abs: &[u64], handlers: &[String]) -> bool {
     let pad_buttons = (0x120u32..=0x13f)
         .chain(0x220u32..=0x223)
         .any(|bit| bit_set(key, bit));
+    if pad_buttons {
+        return true;
+    }
+    // 兜底：内核 joydev 建了 js 节点，但必须不是鼠标类设备——
+    // 不能有鼠标键（BTN_LEFT..BTN_TASK），也不能有 EV_REL 相对轴（bit 2）。
+    let mouse_buttons = (0x110u32..=0x117).any(|bit| bit_set(key, bit));
+    let has_rel = ev & (1 << 2) != 0;
     let has_js = handlers.iter().any(|h| h.starts_with("js"));
-    pad_buttons || has_js
+    has_js && !mouse_buttons && !has_rel
 }
 
 /// 内核位图解析：`/proc` 先打印最高位字，需反转后才是 word0, word1, …。
@@ -743,6 +754,35 @@ B: MSC=10
         assert_eq!(unique.len(), 5, "每个 event 节点一条记录");
     }
 
+    /// 本机真实虚拟鼠标（RustDesk 类 uinput 设备）：声明 EV_REL+EV_ABS，且有 js0 节点，
+    /// 但按键只有鼠标键 BTN_LEFT/RIGHT/MIDDLE，不是手柄。
+    const REAL_FAKE_MOUSE: &str = r#"
+I: Bus=0003 Vendor=2222 Product=3333 Version=0000
+N: Name="mouce-library-fake-mouse"
+P: Phys=
+S: Sysfs=/devices/virtual/input/input33
+U: Uniq=
+H: Handlers=mouse0 event3 js0
+B: PROP=0
+B: EV=f
+B: KEY=70000 0 0 0 0
+B: REL=143
+B: ABS=3
+"#;
+
+    #[test]
+    fn 虚拟鼠标带_js_节点也不被误判为手柄() {
+        assert!(
+            parse(REAL_FAKE_MOUSE).is_empty(),
+            "带 js 节点的 uinput 虚拟鼠标不应被当成手柄"
+        );
+        let text = format!("{REAL_FAKE_MOUSE}\n{XBOX_SERIES_BT}");
+        let pads = parse(&text);
+        assert_eq!(pads.len(), 1, "应只识别出真正的 Xbox 手柄");
+        assert_eq!(pads[0].name, "Xbox Wireless Controller");
+        assert_eq!(pads[0].event_node, "/dev/input/event40");
+    }
+
     #[test]
     fn 键盘与鼠标不会被误判为手柄() {
         assert!(
@@ -770,7 +810,10 @@ B: ABS=10003f
         for pad in parse(&text) {
             let n = pad.name.to_lowercase();
             assert!(
-                !n.contains("keyboard") && !n.contains("mouse"),
+                !n.contains("keyboard")
+                    && !n.contains("mouse")
+                    && !n.contains("mouce")
+                    && !n.contains("fake-mouse"),
                 "键鼠被误判成手柄: {}",
                 pad.name
             );

@@ -1072,7 +1072,14 @@ impl App {
     fn ensure_input_reader(&mut self) {
         let nodes = self.gamepad_device_nodes();
         // 首次进入页面时 index 还是 None（set_devices 的 notify 因重入保护被丢弃），
-        // 这里兜底选中第一台；无设备则保持 None 并停掉读取。
+        // 这里兜底选中第一台；热插拔后原 index 越界也要回落到第一台，
+        // 否则拔掉一台再插上会一直取不到节点、读取线程不重启。无设备则停掉读取。
+        if self
+            .gamepad_index
+            .is_some_and(|i| i as usize >= nodes.len())
+        {
+            self.gamepad_index = None;
+        }
         if self.gamepad_index.is_none() && !nodes.is_empty() {
             self.gamepad_index = Some(0);
         }
